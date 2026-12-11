@@ -172,18 +172,25 @@ def build_pre(Xf, poly=False):
 
 
 # name -> (estimator factory, polynomial?, engineered features?, target type)
+# FINAL = optimized Random Forest chosen by grouped grid search in the notebook (Step 14)
+FINAL = "Random Forest (optimized, final)"
 CONFIGS = {
-    "Random Forest (final: regularised + physics features)":
-        (lambda: RandomForestRegressor(n_estimators=N_TREES, min_samples_leaf=5, max_features=0.5,
-                                       random_state=SEED, n_jobs=-1), False, True, "frac"),
-    "Random Forest (default, raw features)":
-        (lambda: RandomForestRegressor(n_estimators=N_TREES, random_state=SEED, n_jobs=-1), False, False, "logq"),
-    "Multiple Linear Regression":
-        (lambda: LinearRegression(), False, False, "logq"),
-    "Polynomial Regression (deg 2, ridge)":
+    FINAL: (lambda: RandomForestRegressor(n_estimators=300, min_samples_leaf=1, max_features=0.1,
+                                          random_state=SEED, n_jobs=-1), False, False, "logq"),
+    "Random Forest (default)":
+        (lambda: RandomForestRegressor(random_state=SEED, n_jobs=-1), False, False, "logq"),
+    "Polynomial Regression (alpha=100, degree 2)":
         (lambda: Ridge(alpha=100.0), True, False, "logq"),
+    "Multiple Linear Regression (baseline)":
+        (lambda: LinearRegression(), False, False, "logq"),
+    "Random Forest (regularised + physics features)":
+        (lambda: RandomForestRegressor(n_estimators=200, min_samples_leaf=5, max_features=0.5,
+                                       random_state=SEED, n_jobs=-1), False, True, "frac"),
 }
-FINAL = "Random Forest (final: regularised + physics features)"
+SHORT = {FINAL: "RF optimized (final)", "Random Forest (default)": "RF default",
+         "Polynomial Regression (alpha=100, degree 2)": "Polynomial (α=100)",
+         "Multiple Linear Regression (baseline)": "MLR baseline",
+         "Random Forest (regularised + physics features)": "RF regularised + physics"}
 
 
 def arrays(df):
@@ -212,13 +219,15 @@ def oof_predict(df, cfg_name, mode):
         m.fit(Xf.iloc[a], np.log1p(y[a]) if tgt == "logq" else frac[a])
         p = m.predict(Xf.iloc[b])
         q = np.expm1(p) if tgt == "logq" else np.clip(p, 0, 1) * C0[b] / D[b]
-        P[b] = np.clip(q, 0, None)
+        P[b] = np.clip(q, 0, C0[b] / D[b])      # mass balance: 0 <= q <= C0/D
         fold_r2.append(r2_score(y[b], P[b]))
     return P, fold_r2
 
 
 def summarize(y, P, fold_r2):
     return {"Pooled R²": r2_score(y, P),
+            "Fold-mean R²": float(np.mean(fold_r2)),
+            "Fold-std R²": float(np.std(fold_r2, ddof=1)),
             "Log-scale R²": r2_score(np.log1p(y), np.log1p(P)),
             "RMSE (mg/g)": mean_squared_error(y, P) ** 0.5,
             "MAE (mg/g)": mean_absolute_error(y, P),
@@ -244,27 +253,45 @@ def compare_models(df, mode):
 @st.cache_resource(show_spinner="Training the final model...")
 def train_final(df):
     make, poly, eng, tgt = CONFIGS[FINAL]
-    X = add_eng(split_xy(df))
-    _, _, _, frac = arrays(df)
+    X = split_xy(df)
+    y = df[TARGET].values.astype(float)
     m = Pipeline([("pre", build_pre(X, poly)), ("model", make())])
-    m.fit(X, frac)
+    m.fit(X, np.log1p(y))                       # trained on ln(1+q)
     return m
 
 
+@st.cache_data(show_spinner="Running the hold-out test...")
+def holdout(df):
+    """Same 80/20 grouped split as the notebook (Step 8): whole series are held out."""
+    from sklearn.model_selection import GroupShuffleSplit
+    X = split_xy(df)
+    y = df[TARGET].values.astype(float)
+    series = df[ADS_COL].astype(str) + "|" + df["Pollutant"].astype(str) + "|" + df["Wastewater type"].astype(str)
+    tr, te = next(GroupShuffleSplit(1, test_size=0.2, random_state=SEED).split(X, y, series))
+    C0 = df[C0_COL].values.astype(float); D = df[DOSE_COL].values.astype(float)
+    out = {}
+    for name in (FINAL, "Random Forest (default)"):
+        make, poly, _, _ = CONFIGS[name]
+        m = Pipeline([("pre", build_pre(X, poly)), ("model", make())]).fit(X.iloc[tr], np.log1p(y[tr]))
+        p = np.clip(np.expm1(m.predict(X.iloc[te])), 0, C0[te] / D[te])
+        out[name] = {"R²": r2_score(y[te], p), "RMSE (mg/g)": mean_squared_error(y[te], p) ** 0.5,
+                     "MAE (mg/g)": mean_absolute_error(y[te], p)}
+    return pd.DataFrame(out).T, len(tr), len(te)
+
+
 def predict_one(model, base_cols, values_list):
-    """values_list: list of dicts (one per row). Returns removal fraction, q, Ce and tree spread."""
+    """Returns removal fraction, q, Ce, q 10th/90th pct over trees, f 10th/90th pct."""
     row = pd.DataFrame(values_list)[base_cols]
-    Xf = add_eng(row)
     pre, rf = model.named_steps["pre"], model.named_steps["model"]
-    Xt = pre.transform(Xf)
-    f = np.clip(rf.predict(Xt), 0, 1)
+    Xt = pre.transform(row)
     C0 = row[C0_COL].values.astype(float)
     D = row[DOSE_COL].values.astype(float)
-    q = f * C0 / D
-    trees = np.array([np.clip(t.predict(Xt), 0, 1) for t in rf.estimators_])      # (n_trees, n_rows)
-    q_trees = trees * C0 / D
-    return f, q, C0 * (1 - f), np.percentile(q_trees, 10, axis=0), np.percentile(q_trees, 90, axis=0), \
-        np.percentile(trees, 10, axis=0), np.percentile(trees, 90, axis=0)
+    cap = C0 / D                                                   # q can never exceed C0/D
+    q = np.clip(np.expm1(rf.predict(Xt)), 0, cap)
+    f = q * D / C0
+    q_trees = np.array([np.clip(np.expm1(t.predict(Xt)), 0, cap) for t in rf.estimators_])
+    q10, q90 = np.percentile(q_trees, 10, axis=0), np.percentile(q_trees, 90, axis=0)
+    return f, q, C0 * (1 - f), q10, q90, q10 * D / C0, q90 * D / C0
 
 
 def describe_trend(x, f, q, name):
@@ -365,6 +392,7 @@ with c2:
 **Data preparation (same as the notebook)**
 - Raw rows: {len(raw):,}; duplicates removed: {n_dup}
 - Negative capacities set to 0: {n_neg} (negative q is physically impossible, it is analytical noise)
+- Outliers: unusual high capacities are **kept** if they satisfy the mass-balance limit q <= C0/D (see 4.1)
 - **Final concentration Ce is not a model input.** Because q = (C0 - Ce)/D exactly, giving Ce would let the model
   calculate q instead of learning adsorption. Ce is only used to build the training target.
         """
@@ -373,9 +401,10 @@ with c2:
 with st.expander("How the model works (short version)"):
     st.markdown(
         """
-- **Model:** Random Forest (many decision trees, results averaged), regularised with `min_samples_leaf=5` and `max_features=0.5` so trees do not memorise single experiments.
-- **Physics built in:** instead of predicting q directly, the model predicts the **removal fraction f = (C0 - Ce)/C0**, which is bounded between 0 and 1. Then q = f x C0 / D. The big range of q caused by C0/D is handled exactly by the mass balance, not learned. Extra inputs ln(D), ln(C0), C0/D and ln(C0/D) are added.
-- **Validation:** 5-fold *grouped* cross-validation. All rows from one experiment (same adsorbent + pollutant + water) stay together, so the score is not inflated by near-duplicate rows.
+- **Model:** Random Forest (many decision trees, results averaged). Its settings were chosen by a **grouped grid search** (`max_features = 0.1`, `min_samples_leaf = 1`, 300 trees), tuned only on training series so the hold-out test stayed untouched.
+- **Target:** the model learns ln(1 + q). Adsorption capacity is strongly right-skewed, and the log transform stops the few very large values from dominating training. Predictions are converted back to mg/g.
+- **Physics guard-rail:** from the mass balance and Ce >= 0, q can never exceed C0/D. Predictions are capped at this limit, so the final concentration is never negative.
+- **Validation:** 5-fold *grouped* cross-validation plus a hold-out of unseen series. All rows from one experiment (same adsorbent + pollutant + water) stay together, so scores are not inflated by near-duplicate rows.
         """
     )
 
@@ -441,7 +470,7 @@ changed_props = False
 if ads_level:
     with st.expander(f"Adsorbent properties for {adsorbent} (filled automatically; open to edit)"):
         st.caption("These are measured properties of the selected adsorbent. Editing them describes a "
-                   "different material, which the model has not been validated for (see section 4).")
+                   "different material, which the model has not been validated for (see section 4.6).")
         pcols = st.columns(3)
         for j, c in enumerate(ads_level):
             base_val = ads_props.loc[adsorbent, c]
@@ -490,15 +519,51 @@ st.header("4. Engineering analysis and interpretation")
 P_cv, M_cv = cv_final(df)
 y_all = df[TARGET].values
 
-st.subheader("4.1 How good is the model? (grouped cross-validation)")
+st.subheader("4.1 Data quality: outliers and skewness")
+from scipy.stats import skew
+qv = df[TARGET]
+Q1, Q3 = qv.quantile([.25, .75]); IQR = Q3 - Q1
+upper = Q3 + 1.5 * IQR
+is_out = (qv > upper) | (qv < Q1 - 1.5 * IQR)
+bound = df[C0_COL] / df[DOSE_COL]
+n_viol = int((qv[is_out] > bound[is_out] + 1e-9).sum())
+o1, o2, o3, o4 = st.columns(4)
+o1.metric("IQR outliers", f"{int(is_out.sum())} ({100 * is_out.mean():.1f} %)")
+o2.metric("Outliers breaking q <= C0/D", n_viol)
+o3.metric("Skewness of q", f"{skew(qv):.2f}")
+o4.metric("Skewness of ln(1+q)", f"{skew(np.log1p(qv)):.2f}")
+g1, g2 = st.columns(2)
+for col_, vals_, ttl_ in ((g1, qv, "Capacity q (mg/g)"), (g2, np.log1p(qv), "ln(1 + q)")):
+    with col_:
+        fig, ax = plt.subplots(figsize=(5.2, 2.6))
+        ax.hist(vals_, bins=50, color="#2b6cb0", alpha=.8)
+        ax.set(title=f"{ttl_}, skew = {skew(vals_):.2f}", ylabel="Count")
+        ax.grid(alpha=.3)
+        st.pyplot(fig); plt.close(fig)
+st.markdown(
+    f"**Interpretation.** The IQR rule flags {int(is_out.sum())} points above {upper:.0f} mg/g, but an unusual value is only an "
+    f"error if it is physically impossible. From the mass balance with Ce >= 0, q cannot exceed C0/D, and "
+    f"{'none of the outliers break this limit, so they are real high-loading experiments and are kept' if n_viol == 0 else f'{n_viol} of them break it, so they need checking'}. "
+    f"Deleting them would remove exactly the high-loading behaviour the model must learn. The log transform cuts "
+    f"skewness from {skew(qv):.2f} to {skew(np.log1p(qv)):.2f}, which justifies training on ln(1+q)."
+)
+
+st.subheader("4.2 How good is the model? (validation on unseen series)")
 k = st.columns(5)
-for col_, (name_, val_) in zip(k, M_cv.items()):
-    col_.metric(name_, f"{val_:.3f}" if "R²" in name_ else f"{val_:.2f}")
+k[0].metric("Pooled R² (CV)", f"{M_cv['Pooled R²']:.3f}")
+k[1].metric("Fold-mean R² ± std", f"{M_cv['Fold-mean R²']:.3f} ± {M_cv['Fold-std R²']:.3f}")
+k[2].metric("Log-scale R²", f"{M_cv['Log-scale R²']:.3f}")
+k[3].metric("RMSE (mg/g)", f"{M_cv['RMSE (mg/g)']:.1f}")
+k[4].metric("MAE (mg/g)", f"{M_cv['MAE (mg/g)']:.1f}")
+ho, n_tr_ho, n_te_ho = holdout(df)
+hf = ho.loc[FINAL]
+st.markdown(f"**Independent hold-out check** ({n_te_ho} rows from series never used in training): "
+            f"R² = **{hf['R²']:.3f}**, RMSE = **{hf['RMSE (mg/g)']:.1f} mg/g**, MAE = **{hf['MAE (mg/g)']:.1f} mg/g**.")
 st.markdown(
     "Every point below was predicted by a model that **never saw that experimental series** during training. "
     "R² tells how much of the variation in q is explained. RMSE and MAE are typical errors in mg/g. "
     "A few very large capacities dominate RMSE and R² in mg/g, so the **log-scale R²** also checks small "
-    "capacities. A low worst-fold R² means accuracy depends on which series are left out."
+    "capacities. The ± value is the spread between folds: a large spread means accuracy depends on which series are left out."
 )
 
 p1, p2 = st.columns(2)
@@ -528,16 +593,19 @@ with p2:
 
 hi_cut = np.percentile(y_all, 75)
 bias_hi = res[y_all >= hi_cut].mean()
+very_hi = y_all >= 250
+bias_vhi = res[very_hi].mean() if very_hi.any() else float("nan")
 st.markdown(
     f"**Reading the plots.** Points on the dashed line are perfect. Residuals should scatter evenly around zero. "
     f"Here the mean residual is {res.mean():.2f} mg/g overall and {bias_hi:.2f} mg/g for the top 25 % of capacities "
     f"({'the model under-predicts the best-performing systems, typical of tree models that average and cannot reach extremes' if bias_hi > 0 else 'no strong under-prediction of the highest capacities'}). "
+    f"{'For capacities above 250 mg/g the mean residual is %.1f mg/g (%d points): few training points exist there and the log back-transform biases predictions low. ' % (bias_vhi, int(very_hi.sum())) if very_hi.any() else ''}"
     f"A fan shape (residuals growing with predicted q) means errors are roughly proportional to the size of q, "
     f"which is expected for concentration-driven processes."
 )
 
 # ---- feature importance ----
-st.subheader("4.2 Which inputs drive the prediction? (feature importance)")
+st.subheader("4.3 Which inputs drive the prediction? (feature importance)")
 rf = model.named_steps["model"]
 pre = model.named_steps["pre"]
 fnames = [n.split("__", 1)[1] for n in pre.get_feature_names_out()]
@@ -563,14 +631,12 @@ ax.barh([label(c) if c in base_cols else c for c in top.index], top.values, colo
 ax.set_xlabel("Importance (share of total variance reduction)")
 ax.set_title("Top inputs of the Random Forest")
 from matplotlib.patches import Patch
-ax.legend(handles=[Patch(color="#6b46c1", label="Physics-based (from C0, D)"),
-                   Patch(color="#2b6cb0", label="Adsorbent property"),
+ax.legend(handles=[Patch(color="#2b6cb0", label="Adsorbent property"),
                    Patch(color="#2f855a", label="Process / water")], loc="lower right")
 ax.grid(alpha=.3, axis="x")
 st.pyplot(fig); plt.close(fig)
 
-grp_share = {"Physics-based features (C0, dose)": imp[[c for c in imp.index if c in eng_names]].sum(),
-             "Adsorbent properties": imp[[c for c in imp.index if c in ads_level]].sum(),
+grp_share = {"Adsorbent properties": imp[[c for c in imp.index if c in ads_level]].sum(),
              "Other process / water inputs": imp[[c for c in imp.index if c not in eng_names and c not in ads_level]].sum()}
 top3 = ", ".join(f"**{c}** ({v * 100:.0f} %)" for c, v in imp.head(3).items())
 st.markdown(
@@ -584,7 +650,7 @@ st.markdown(
 )
 
 # ---- sensitivity ----
-st.subheader("4.3 Sensitivity trends: what happens if one input changes?")
+st.subheader("4.4 Sensitivity trends: what happens if one input changes?")
 st.caption("All other inputs stay at the values you chose above. The dashed line marks your current value.")
 sens_vars = [c for c in proc_num if df[c].nunique() > 1]
 if sens_vars:
@@ -623,7 +689,7 @@ if sens_vars:
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 # ---- physics check ----
-st.subheader("4.4 Physics consistency check: does q follow the mass balance?")
+st.subheader("4.5 Physics consistency check: does q follow the mass balance?")
 dgrid = np.linspace(float(df[DOSE_COL].min()), float(df[DOSE_COL].max()), 30)
 fd, qd, *_ = predict_one(model, base_cols, [{**values, DOSE_COL: float(x)} for x in dgrid])
 ok = qd > 0
@@ -642,9 +708,24 @@ if ok.sum() > 5 and len(np.unique(dgrid)) > 1:
     st.markdown(msg)
 
 # ---- model comparison ----
-st.subheader("4.5 Why this model? Comparison with simpler models")
-st.markdown("Choosing a model needs evidence. Compare the final model with multiple linear regression, "
-            "polynomial regression and a default Random Forest using the same grouped cross-validation.")
+st.subheader("4.6 Why this model? Comparison and tuning")
+st.markdown("Choosing a model needs evidence. The final model is compared with a multiple-linear-regression baseline, "
+            "polynomial regression and a default Random Forest, all with the same grouped cross-validation.")
+with st.expander("How the Random Forest was optimized (grouped grid search, from the notebook)"):
+    st.markdown(
+        """
+Hyper-parameters were chosen by `GridSearchCV` with **grouped** folds on the training series only, so the hold-out series never influenced the choice.
+
+| Parameter | Grid tried | Selected |
+|---|---|---|
+| `max_features` | 0.05, 0.1, 0.2, 0.3, 0.5, 1.0 | **0.1** (about 4 features per split) |
+| `min_samples_leaf` | 1, 3, 5, 10 | **1** |
+| `n_estimators` | fixed at 300 | 300 |
+
+**Why it helps:** letting each split see only a few features makes the trees less alike, so their average has lower variance. This is why the tuned forest is more *stable* across experimental series than the default one. The default forest can look slightly better on one lucky hold-out split, which is why selection uses cross-validation, not a single split.
+        """)
+    st.dataframe(ho.round(3), width="stretch")
+    st.caption("Hold-out test on unseen series (same split for both models).")
 cc1, cc2 = st.columns(2)
 run_cmp = cc1.button("Run model comparison (series split)")
 run_loao = cc2.button("Run new-adsorbent stress test (leave-one-adsorbent-out)")
@@ -654,38 +735,41 @@ for flag, mode, title in ((run_cmp, "series", "Known adsorbents, new pollutant/w
         tbl = compare_models(df, mode)
         st.markdown(f"**{title}**")
         st.dataframe(tbl.round(3), width="stretch")
+        metric_plot = "Fold-mean R²" if mode == "series" else "Pooled R²"
         fig, ax = plt.subplots(figsize=(8, 3.4))
-        ax.barh([n.split(" (")[0] + (" (final)" if n == FINAL else "") if n != "Random Forest (default, raw features)"
-                 else "Random Forest (default)" for n in tbl.index][::-1], tbl["Log-scale R²"][::-1], color="#2b6cb0")
+        names_ = [SHORT.get(n, n) for n in tbl.index]
+        ax.barh(names_[::-1], tbl[metric_plot][::-1],
+                xerr=(tbl["Fold-std R²"][::-1] if mode == "series" else None), capsize=3,
+                color=["#2f855a" if n == FINAL else "#a0aec0" for n in tbl.index][::-1])
         ax.axvline(0, color="k", lw=1)
-        ax.set(xlabel="Log-scale R² (cross-validated)", title=title)
+        ax.set(xlabel=f"{metric_plot} (cross-validated)" + (", error bar = std over folds" if mode == "series" else ""),
+               title=title)
         ax.grid(alpha=.3, axis="x")
         st.pyplot(fig); plt.close(fig)
-        best = {m_: tbl[m_].idxmax() if "R²" in m_ else tbl[m_].idxmin() for m_ in tbl.columns if m_ != "Worst-fold R²"}
-        st.markdown("**Best model per metric:** " + "; ".join(f"{m_}: {n_.split(' (')[0] if 'Forest' not in n_ else ('RF final' if n_ == FINAL else 'RF default')}"
-                                                            for m_, n_ in best.items())
-                    + ". No model has to win every metric; the choice is justified by the metrics that matter for the use case "
+        cols_ = [c_ for c_ in tbl.columns if c_ != "Fold-std R²"]
+        best = {m_: (tbl[m_].idxmax() if "R²" in m_ else tbl[m_].idxmin()) for m_ in cols_ if m_ != "Worst-fold R²"}
+        st.markdown("**Best model per metric:** " + "; ".join(f"{m_}: {SHORT.get(n_, n_)}" for m_, n_ in best.items())
+                    + ". No model has to win every metric: choose by the metrics that matter for the use case "
                       "(error in mg/g and stability across folds).")
         if mode == "adsorbent":
-            st.caption("Worst-fold R² is not meaningful here because each fold contains only one adsorbent.")
-        if mode == "adsorbent":
+            st.caption("Per-fold R² is not meaningful here because each fold contains only one adsorbent, so pooled R² is used.")
             st.markdown("A value near or below 0 means the model is no better than predicting the average. "
                         "With only a handful of adsorbents there are only a handful of different property sets, "
-                        "so predicting a brand-new material is not reliable.")
+                        "so predicting a brand-new material is not reliable. Only more *different* adsorbents in the data can fix this.")
         else:
-            st.markdown("Non-linear tree models can follow saturation (isotherm shape) and interactions between "
-                        "pH, dose and concentration, while straight-line models cannot. That is why the Random "
-                        "Forest with physics features is used.")
+            st.markdown("Linear models cannot follow saturation (isotherm shape) or interactions between pH, dose and "
+                        "concentration, and polynomial terms are unstable across series. Tree models capture these directly. "
+                        "The optimized forest is chosen because of its accuracy **and** its smaller fold-to-fold spread.")
 
 # ---- written interpretation ----
-st.subheader("4.6 Summary of engineering interpretation")
+st.subheader("4.7 Summary of engineering interpretation")
 prop_lines = "\n".join(f"- **{c}:** {explain(c)}" for c in ads_level)
 st.markdown(
     f"""
 **What the model learned, in adsorption terms**
 
-1. **Mass balance first.** The model predicts removal fraction and converts it with q = f x C0 / D, so predictions
-   always obey conservation of mass (Ce is never negative and (C0 - Ce)/D equals q).
+1. **Mass balance as a guard-rail.** The model predicts ln(1+q) and the result is capped at C0/D, so Ce is never
+   negative and (C0 - Ce)/D always equals q. The 1/D behaviour itself is learned from data, and section 4.5 checks it.
 2. **Driving force and saturation.** Raising C0 increases q at first, then it flattens as the surface saturates
    (Langmuir-type behaviour). Removal % falls at high C0 because sites become limiting.
 3. **Dose trade-off.** More adsorbent raises removal % but lowers q (mg/g). The design choice is a trade-off between
@@ -700,12 +784,12 @@ st.markdown(
 **Limits of the model (be honest about them)**
 - Reliable for **known adsorbents** under **new pollutant / water / operating-condition combinations**
   (supported by grouped cross-validation).
-- **Not reliable for a completely new adsorbent**: the stress test in 4.5 shows much lower accuracy.
+- **Not reliable for a completely new adsorbent**: the stress test in 4.6 shows much lower accuracy.
 - Random Forests cannot extrapolate. Predictions outside the data ranges (sliders are limited to those ranges) flatten out.
 - The importance and trends show **association in the data**, not proof of mechanism. Lab experiments are needed to confirm it.
     """
 )
 
 st.divider()
-st.caption("Model: regularised Random Forest on removal fraction with physics-based features | "
+st.caption("Model: grid-search-optimized Random Forest on ln(1+q), capped at C0/D | "
            "Validation: 5-fold grouped cross-validation | Built with Streamlit and scikit-learn")
